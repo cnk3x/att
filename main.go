@@ -8,9 +8,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/fatih/color"
@@ -25,7 +25,7 @@ func main() {
 		flag.PrintDefaults()
 	}
 
-	comPort := flag.String("com", "COM11", "COM端口号")
+	comPort := flag.String("com", defPort, "COM端口号")
 	baud := flag.Int("baud", 115200, "波特率")
 	flag.Parse()
 
@@ -51,11 +51,12 @@ func Run(ctx context.Context, options RunOptions) (err error) {
 	c := &serial.Config{Name: options.Port, Baud: options.Baud, ReadTimeout: time.Second * 3}
 	s, e := serial.OpenPort(c)
 	if err = e; err != nil {
+		err = fmt.Errorf("open serial port error: %w", err)
 		return
 	}
 	defer s.Close()
 
-	fmt.Printf("connected, port: %s, baud: %d\n\n", options.Port, options.Baud)
+	color.HiYellow("connected, port: %s, baud: %d\n\n", options.Port, options.Baud)
 
 	var sSend = func(data []byte) (err error) {
 		if len(data) == 0 {
@@ -67,9 +68,10 @@ func Run(ctx context.Context, options RunOptions) (err error) {
 
 	wait := &sync.WaitGroup{}
 
-	// \033[1A
+	//wait close
+	wait.Go(func() { <-ctx.Done(); s.Close() })
 
-	//input
+	//send
 	wait.Go(func() {
 		fmt.Print(color.YellowString(">>: "))
 		for scan := bufio.NewScanner(os.Stdin); scan.Scan(); {
@@ -93,37 +95,47 @@ func Run(ctx context.Context, options RunOptions) (err error) {
 		}
 	})
 
-	//output
+	//recv
 	wait.Go(func() {
 		buf := make([]byte, 1024)
+
+		var bufRead = func(n int, e error) (recv string, err error) {
+			if eIsNil(e) {
+				recv = strings.TrimSpace(string(buf[:n]))
+			} else {
+				err = e
+			}
+			return
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			default:
-				n, e := s.Read(buf)
-				if err = e; err != nil && err != syscall.Errno(995) {
-					fmt.Printf("\r%s\n", color.RedString("<<: %s (%T[%d])", time.Now().Format("03:04:05.000PM"), err, err))
-					fmt.Printf("%s\n\n", color.RedString(strings.TrimSpace(err.Error())))
+				recv, err := bufRead(s.Read(buf))
+
+				headf, bodyf := color.CyanString, fmt.Sprintf
+				if err != nil {
+					recv = err.Error()
+					headf, bodyf = color.HiRedString, color.RedString
 				}
-				if n > 0 {
-					fmt.Printf("\r%s\n", color.CyanString("<<: %s (bytes: %d)", time.Now().Format("03:04:05.000PM"), n))
-					fmt.Printf("%s\n\n", strings.TrimSpace(string(buf[:n])))
+
+				if recv != "" {
+					fmt.Printf("\r%s\n", headf("<<: %s (bytes: %d)", time.Now().Format("03:04:05.000PM"), len(recv)))
+					fmt.Printf("%s\n\n", bodyf(recv))
 					fmt.Print(color.YellowString(">>: "))
 				}
 			}
 		}
 	})
 
-	//wait close
-	wait.Go(func() {
-		<-ctx.Done()
-		s.Close()
-	})
-
 	wait.Wait()
 
-	fmt.Printf("\ndisconnected\n")
-	time.Sleep(time.Second)
+	fmt.Println()
+	fmt.Println(color.HiRedString("disconnected"))
+	if runtime.GOOS == "windows" {
+		time.Sleep(time.Second)
+	}
 	return nil
 }
